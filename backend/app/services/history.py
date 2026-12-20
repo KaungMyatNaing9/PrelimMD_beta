@@ -12,6 +12,7 @@ Neither is derived from anything new. The revisions are already on disk; this re
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -59,8 +60,122 @@ def patient_key(analysis: FormAnalysis) -> str | None:
     birth = values.get(BIRTH_KEY)
     names = [_text(values[k]) for k in NAME_KEYS if values.get(k)]
     if not names or not birth:
+        # A form the patient uploaded themselves is filed under the account that sent it.
+        own = analysis.submitted_by or {}
+        if own.get("name"):
+            return f"{_text(own['name'])}|{_text(own.get('dob', ''))}"
         return None
     return f"{'-'.join(sorted(names))}|{_text(birth)}"
+
+
+def identity(analysis: FormAnalysis) -> tuple[str | None, str | None]:
+    """The patient's name and date of birth as the form gives them, for a person to read.
+
+    ``patient_key`` folds both into an identifier; a front desk wants to see them.
+    """
+    values = _values(analysis)
+    parts = [str(values[k]) for k in ("patient.first_name", "patient.last_name") if values.get(k)]
+    name = str(values.get("patient.full_name") or " ".join(parts))
+    birth = values.get(BIRTH_KEY)
+    own = analysis.submitted_by or {}
+    name = name or own.get("name", "")
+    birth = birth or own.get("dob") or None
+    return (name or None, str(birth) if birth else None)
+
+
+def _day(written: str) -> tuple[int, int, int] | None:
+    """Year, month and day of a written date: ISO, or month first as US forms print it."""
+    if m := re.fullmatch(r"\s*(\d{4})\D(\d{1,2})\D(\d{1,2})\s*", written):
+        return int(m[1]), int(m[2]), int(m[3])
+    if m := re.fullmatch(r"\s*(\d{1,2})\D(\d{1,2})\D(\d{4})\s*", written):
+        return int(m[3]), int(m[1]), int(m[2])
+    return None
+
+
+def is_patient(analysis: FormAnalysis, name: str, date_of_birth: str, account: str = "") -> bool:
+    """Whether a form is about the person with this name and date of birth.
+
+    Every word of the name given must be on the form, in any order and in any of its name
+    fields, so "Rosa Villanueva" finds a first and last name read apart. At least two words,
+    so a first name alone finds nobody. The dates must be the same day however each is
+    written. This is a lookup, not proof of identity: anyone who knows both can make it.
+    """
+    asked = set(re.findall(r"[a-z0-9]+", name.lower()))
+    if len(asked) < 2:
+        return False
+    # A form a patient uploaded belongs to the account that sent it, and to no other account
+    # however alike the names: two accounts called the same never share uploads.
+    own = analysis.submitted_by or {}
+    if own:
+        return bool(account) and own.get("account") == account
+    values = _values(analysis)
+    birth = values.get(BIRTH_KEY)
+    # A form the clinic read is matched on name and birth date both, never on a name alone.
+    if not birth or not date_of_birth:
+        return False
+    stored, given = _day(str(birth)), _day(date_of_birth)
+    same_day = stored == given if stored and given else _text(birth) == _text(date_of_birth)
+    words: set[str] = set()
+    for key in NAME_KEYS:
+        if values.get(key):
+            words |= set(re.findall(r"[a-z0-9]+", str(values[key]).lower()))
+    return same_day and asked <= words
+
+
+NAME_PARTS = ("patient.first_name", "patient.middle_name", "patient.last_name")
+# Questions about the form or the visit, not about the person: they stay with their form.
+NOT_THE_PERSON = ("form.", "consent.", "signature.")
+# How `canonical_registry.match` reports a caption that is one of the question's own aliases.
+EXACT = ("exact alias", "exact alias (plural)")
+
+
+def standard_record(theirs: list[tuple[FormAnalysis, datetime]]) -> list[dict[str, Any]]:
+    """One answer per standard question across a patient's forms, in the vocabulary's order.
+
+    A form asks for the same thing in many places -- the name at the top of every page, the
+    birth date twice -- and different forms word it differently. Filed under one canonical
+    key, these are one answer. The newest form's value leads; any other value read for the
+    same question is kept beside it, because settling a disagreement is a person's job. First,
+    middle and last names make the name when no whole name was read, and stand in for it.
+    """
+    from app.services.canonical_registry import FIELDS, REGISTRY
+
+    values: dict[str, list[Any]] = {}
+    for analysis, _ in reversed(theirs):  # newest first
+        # On one form, a caption in the question's own words outranks one the matcher reached
+        # by a fragment: "Date of next visit with referring physician" ends in "physician" and
+        # was filed beside the form's own "Primary Care Physician", so a date led the record.
+        exact = {
+            f.canonical_key for f in analysis.detected_fields
+            if f.mapping_reason in EXACT and f.normalized_value not in (None, "")
+        }
+        for field in analysis.detected_fields:
+            key, value = field.canonical_key, field.normalized_value
+            if key not in REGISTRY or key.startswith(NOT_THE_PERSON):
+                continue
+            if key in exact and field.mapping_reason not in EXACT:
+                continue
+            if value in (None, "") or isinstance(value, bool):
+                continue
+            seen = values.setdefault(key, [])
+            if _text(value) not in {_text(v) for v in seen}:
+                seen.append(value)
+    parts = [values[k][0] for k in NAME_PARTS if k in values]
+    if "patient.full_name" not in values and len(parts) >= 2:
+        values["patient.full_name"] = [" ".join(str(p) for p in parts)]
+    if "patient.full_name" in values:
+        for key in NAME_PARTS:
+            values.pop(key, None)
+    return [
+        {
+            "key": key,
+            "label": REGISTRY[key].display_name,
+            "value": str(values[key][0]),
+            "also": [str(v) for v in values[key][1:]],
+        }
+        for key in (str(row[0]) for row in FIELDS)
+        if key in values
+    ]
 
 
 class Event(NamedTuple):

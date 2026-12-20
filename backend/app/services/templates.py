@@ -8,7 +8,7 @@ except ImportError:  # dependency is required at runtime; retain schema/normaliz
     cv2 = None  # type: ignore[assignment]
 import numpy as np
 
-from app.schemas.models import TemplateDefinition
+from app.schemas.models import BoundingBox, TemplateDefinition
 
 ROOT = Path(__file__).resolve().parents[3]
 # Corpus masters are frozen evaluation ground truth; templates derived at runtime are kept
@@ -63,6 +63,293 @@ def _geometric_score(matches, query_keys, master_keys) -> float:
     return inliers / len(ranked)
 
 
+# Lining a photograph up with a clean page. The match score above was set on clean renders.
+# Against their own form's PDF, the five handwriting-set photographs score 0.25-0.63 on it
+# and four of them fall under MATCH_THRESHOLD (2026-11-25). More features, a ratio test and
+# a check of the printing itself replace it here, the printing checked both ways
+# (2026-11-26). The right blank: 0.66+ on 111 benchmark pages given a simulated camera,
+# 0.80+ on six real phone photographs. A wrong one: 0.42 at most across 12432 pairs of
+# different forms' first pages, 0.43 at most for another page of the same packet. Aligned
+# points land within 0.5 mm (95th percentile) on a flat page. A curled or folded page is
+# not flat, and a single homography leaves 3-17 mm there that this score does not see.
+ALIGN_FEATURES = 5000
+ALIGN_RATIO = 0.75
+MIN_ALIGNED_POINTS = 30
+# The share of each page's printing that must be found on the other once lined up.
+ALIGN_THRESHOLD = 0.6
+# The area the target page covers on the source, as a share of the source: 0.6-1.0 for a
+# photograph of the page, more when the photograph cuts the page off.
+MIN_OUTLINE, MAX_OUTLINE = 0.2, 5.0
+# The distance in pixels, at MATCH_WIDTH, within which a stroke counts as the target's own
+# printing: 5 px of 1200 across a letter page is 0.9 mm.
+INK_TOLERANCE = 5
+
+
+class _Page:
+    """A page reduced to what lining it up needs: its features and its printing."""
+
+    def __init__(self, image: np.ndarray) -> None:
+        self.gray = _normalised(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
+        self.keys, self.desc = cv2.ORB_create(ALIGN_FEATURES).detectAndCompute(self.gray, None)
+        self.ink = _ink(self.gray)
+
+
+def _ink(gray: np.ndarray) -> np.ndarray:
+    """Dark strokes against their surroundings: printing, rules, writing. Local, so a
+    shadow across a photograph does not read as ink."""
+    return cv2.adaptiveThreshold(
+        gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 25, 15
+    ) > 0
+
+
+def page_alignment(
+    source: np.ndarray | _Page, target: np.ndarray | _Page
+) -> tuple[np.ndarray | None, float]:
+    """Where each point of ``source`` lies on ``target``, as a map between page fractions,
+    and how far the two agree once lined up: the lower of the two shares of printing found.
+
+    Two pictures of one page: a phone photograph and the form's own PDF render, say. Page
+    fractions are only comparable between the two when the photograph is framed exactly like
+    the render, and a photograph never is: the page sits inside the table it lies on,
+    tilted, at another scale. The share is held to ``ALIGN_THRESHOLD`` by the caller. It is
+    what says the two are one form, because two different forms can still agree on a few
+    dozen points (rules and common captions) but not on where their printing is.
+    """
+    if cv2 is None:
+        raise RuntimeError("OpenCV is required for page alignment; install backend dependencies")
+    a = source if isinstance(source, _Page) else _Page(source)
+    b = target if isinstance(target, _Page) else _Page(target)
+    if a.desc is None or b.desc is None or len(b.keys) < 2:
+        return None, 0.0
+    pairs = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(a.desc, b.desc, k=2)
+    good = [m for m, *rest in pairs if rest and m.distance < ALIGN_RATIO * rest[0].distance]
+    if len(good) < MIN_ALIGNED_POINTS:
+        return None, 0.0
+    points_a = np.float32([a.keys[m.queryIdx].pt for m in good])
+    points_b = np.float32([b.keys[m.trainIdx].pt for m in good])
+    homography, mask = cv2.findHomography(points_a, points_b, cv2.RANSAC, 5.0)
+    if homography is None or mask is None or int(mask.sum()) < MIN_ALIGNED_POINTS:
+        return None, 0.0
+    height, width = b.gray.shape
+    # Pixels of the normalised source -> pixels of the normalised target, wrapped so that
+    # page fractions go in and page fractions come out.
+    to_pixels = np.diag([a.gray.shape[1], a.gray.shape[0], 1.0])
+    to_fractions = np.diag([1.0 / width, 1.0 / height, 1.0])
+    transform = to_fractions @ homography @ to_pixels
+    # The target page drawn on the source must be a page: a fit that folds it into a sliver
+    # or a bow tie smears the source's ink across the target and "finds" its printing.
+    outline = cv2.perspectiveTransform(
+        np.float32([[[0, 0]], [[1, 0]], [[1, 1]], [[0, 1]]]), np.linalg.inv(transform)
+    ).astype(np.float32)
+    if not cv2.isContourConvex(outline) or not MIN_OUTLINE <= cv2.contourArea(outline) <= MAX_OUTLINE:
+        return None, 0.0
+    lined_up = cv2.warpPerspective(a.gray, homography, (width, height), borderValue=255)
+    covered = cv2.warpPerspective(np.full(a.gray.shape, 255, np.uint8), homography, (width, height)) > 0
+    source_ink = _ink(lined_up) & covered
+    near = np.ones((INK_TOLERANCE, INK_TOLERANCE), np.uint8)
+    # Both ways: the target's printing found on the source, and the source's found on the
+    # target. One way alone passes a page that is part of the other: page 1 of a packet
+    # whose banner and rules page 0 repeats (0.61), or half the right form (0.94).
+    found = float((b.ink & (cv2.dilate(source_ink.astype(np.uint8), near) > 0)).sum()) / max(1, int(b.ink.sum()))
+    kept = float((source_ink & (cv2.dilate(b.ink.astype(np.uint8), near) > 0)).sum()) / max(1, int(source_ink.sum()))
+    return transform, min(found, kept)
+
+
+# Correcting the flat fit where the paper was not flat: small patches of the target are found
+# on the lined-up source, coarse then fine (patch, step, search radius, in pixels at
+# MATCH_WIDTH), and their shifts are smoothed into one correction across the page.
+BEND_LEVELS = ((128, 64, 96), (64, 32, 16))
+# A patch is placed only where it fits well, and clearly better than anywhere else near it:
+# a row of identical boxes fits one row down nearly as well.
+BEND_MIN_FIT = 0.5
+BEND_MIN_MARGIN = 0.08
+# A shift this far from its neighbours' (pixels) is a false fit, not a bend, and so is one
+# no three neighbours back up.
+BEND_OUTLIER = 8.0
+BEND_MIN_PATCHES = 8
+# A page counts as bent once three backed-up patches have moved this far (pixels, ~0.5 mm).
+# A flat page keeps the flat fit exactly: correcting one anyway only added noise.
+BEND_MIN_SHIFT = 3.0
+
+
+class PageMap:
+    """Page fractions of one picture of a page -> page fractions of another.
+
+    The flat fit (``page_alignment``) and, where the paper was curled, bowed or folded, a
+    smooth correction to it measured patch by patch (``page_map``). ``map_box`` takes this
+    or a bare 3x3 matrix.
+    """
+
+    def __init__(
+        self,
+        homography: np.ndarray,
+        source_shape: tuple[int, ...],
+        target_shape: tuple[int, ...],
+        points: np.ndarray | None = None,
+        shifts: np.ndarray | None = None,
+        sigma: float = 1.0,
+    ) -> None:
+        self.homography = homography  # normalised source pixels -> normalised target pixels
+        self.source_shape, self.target_shape = source_shape, target_shape
+        self.points, self.shifts, self.sigma = points, shifts, sigma
+
+    def shift(self, at: np.ndarray) -> np.ndarray:
+        """How far the lined-up source sits from each target point (pixels): a weighted
+        mean of the nearby patches' shifts, zero where none was measured."""
+        if self.points is None or self.shifts is None:
+            return np.zeros_like(at)
+        out = np.empty_like(at)
+        for i in range(0, len(at), 2000):
+            d2 = ((at[i:i + 2000, None, :] - self.points[None]) ** 2).sum(-1)
+            w = np.exp(-(d2 - d2.min(1, keepdims=True)) / (2 * self.sigma ** 2))
+            out[i:i + 2000] = (w[:, :, None] * self.shifts[None]).sum(1) / w.sum(1, keepdims=True)
+        return out
+
+    def __call__(self, fractions: np.ndarray) -> np.ndarray:
+        source = np.asarray(fractions, float).reshape(-1, 2) * [self.source_shape[1], self.source_shape[0]]
+        lined = cv2.perspectiveTransform(source.reshape(-1, 1, 2), self.homography).reshape(-1, 2)
+        # The patch shifts are measured from target points, so solve target + shift(target)
+        # = lined; the correction varies slowly, so a few rounds settle it.
+        target = lined.copy()
+        for _ in range(4):
+            target = lined - self.shift(target)
+        return target / [self.target_shape[1], self.target_shape[0]]
+
+
+def page_map(source: np.ndarray | _Page, target: np.ndarray | _Page, transform: np.ndarray) -> PageMap:
+    """``transform`` (from ``page_alignment``) corrected where the page was not flat.
+
+    One homography describes a flat page. A photographed page is often curled at an edge,
+    bowed or folded, and there the flat fit leaves 3-17 mm (camera stress test, 2026-11-26),
+    enough to put a value in the box above or below its own. So the target is cut into
+    patches, each found on the lined-up source near where the fit puts it, and their shifts
+    become a smooth correction. A level that finds too few patches keeps the coarser map.
+    """
+    a = source if isinstance(source, _Page) else _Page(source)
+    b = target if isinstance(target, _Page) else _Page(target)
+    height, width = b.gray.shape
+    homography = (
+        np.diag([width, height, 1.0]) @ transform @ np.diag([1.0 / a.gray.shape[1], 1.0 / a.gray.shape[0], 1.0])
+    )
+    lined = cv2.warpPerspective(a.gray, homography, (width, height), borderValue=255)
+    flat = found = PageMap(homography, a.gray.shape, b.gray.shape)
+    bent = False
+    for patch, step, search in BEND_LEVELS:
+        half = patch // 2
+        ys, xs = np.mgrid[half:height - half:step, half:width - half:step]
+        centres = np.stack([xs.ravel(), ys.ravel()], 1)
+        centres = np.array(
+            [c for c in centres if b.ink[c[1] - half:c[1] + half, c[0] - half:c[0] + half].mean() >= 0.03]
+        )
+        if not len(centres):
+            break
+        predicted = found.shift(centres.astype(float))
+        points, shifts = [], []
+        for (x, y), (px, py) in zip(centres, predicted, strict=True):
+            x0, y0 = round(float(x + px)) - half - search, round(float(y + py)) - half - search
+            if x0 < 0 or y0 < 0 or x0 + patch + 2 * search > width or y0 + patch + 2 * search > height:
+                continue
+            fit = np.nan_to_num(cv2.matchTemplate(
+                lined[y0:y0 + patch + 2 * search, x0:x0 + patch + 2 * search],
+                b.gray[y - half:y + half, x - half:x + half],
+                cv2.TM_CCOEFF_NORMED,
+            ), nan=-1.0)
+            _, best, _, (lx, ly) = cv2.minMaxLoc(fit)
+            # The edge of the search is where a fit lands when the true place is beyond it.
+            if best < BEND_MIN_FIT or lx in (0, fit.shape[1] - 1) or ly in (0, fit.shape[0] - 1):
+                continue
+            cv2.rectangle(fit, (lx - 6, ly - 6), (lx + 6, ly + 6), -1.0, -1)
+            if best - fit.max() < BEND_MIN_MARGIN:
+                continue
+            points.append((x, y))
+            shifts.append((x0 + lx + half - x, y0 + ly + half - y))
+        if len(points) < BEND_MIN_PATCHES:
+            break
+        P, S = np.array(points, float), np.array(shifts, float)
+        apart = np.hypot(*(P[:, None] - P[None]).transpose(2, 0, 1))
+        keep = np.zeros(len(P), bool)
+        for i in range(len(P)):
+            near = (apart[i] > 0) & (apart[i] < 2.5 * step)
+            keep[i] = near.sum() >= 3 and np.hypot(*(S[i] - np.median(S[near], 0))) <= BEND_OUTLIER
+        if keep.sum() < BEND_MIN_PATCHES:
+            break
+        bent = bent or int((np.hypot(*S[keep].T) > BEND_MIN_SHIFT).sum()) >= 3
+        found = PageMap(homography, a.gray.shape, b.gray.shape, P[keep], S[keep], sigma=1.5 * step)
+    return found if bent else flat
+
+
+def master_source(template: TemplateDefinition, artifact_root: Path) -> str | None:
+    """"pdf" or "image": what a template's master pages were made from.
+
+    Recorded on templates learned since 2026-11-25. Before that, the upload it was learned
+    from says, in ``artifact_root`` or among the deleted uploads kept beside it. Otherwise
+    it is not known.
+    """
+    if template.master_source:
+        return template.master_source
+    if not template.derived_from:
+        return None
+    folder = artifact_root / template.derived_from
+    if not folder.is_dir():
+        folder = artifact_root / ".deleted" / template.derived_from
+    if (folder / "source.pdf").is_file():
+        return "pdf"
+    return "image" if any(folder.glob("source.*")) else None
+
+
+def find_clean_template(
+    photo: np.ndarray, artifact_root: Path
+) -> tuple[TemplateDefinition, float] | None:
+    """The learned form with a clean master that this photographed first page is, if any.
+
+    The upload matcher's score refuses most real photographs (see ``ALIGN_THRESHOLD``), so a
+    photograph of a form whose blank PDF the clinic already gave is learned again, from the
+    photograph. This looks for that form among the templates with a PDF master, first
+    pages only: a copy's page 0 is refilled onto a template's page 0. The best match is
+    taken, and only above the threshold.
+    """
+    page = _Page(photo)
+    best: tuple[TemplateDefinition, float] | None = None
+    for template in registry.all():
+        if master_source(template, artifact_root) != "pdf":
+            continue
+        master = registry.alignment_page(template.template_id, 0)
+        if master is None:
+            continue
+        _, found = page_alignment(page, master)
+        if found >= ALIGN_THRESHOLD and (best is None or found > best[1]):
+            best = (template, found)
+    return best
+
+
+def map_box(transform: "np.ndarray | PageMap", box: BoundingBox) -> BoundingBox | None:
+    """``box`` carried through ``transform`` (``page_alignment``'s matrix or a ``PageMap``),
+    or None if it lands mostly off the page -- a word read on the table around a form."""
+    corners = np.float32(
+        [[box.x, box.y], [box.x + box.width, box.y],
+         [box.x, box.y + box.height], [box.x + box.width, box.y + box.height]]
+    ).reshape(-1, 1, 2)
+    if isinstance(transform, PageMap):
+        moved = transform(corners.reshape(-1, 2)).astype(float)
+    else:
+        moved = cv2.perspectiveTransform(corners, transform).reshape(-1, 2).astype(float)
+    x0, y0 = (float(v) for v in moved.min(axis=0))
+    x1, y1 = (float(v) for v in moved.max(axis=0))
+    area = (x1 - x0) * (y1 - y0)
+    cx0, cy0, cx1, cy1 = max(0.0, x0), max(0.0, y0), min(1.0, x1), min(1.0, y1)
+    if area <= 0 or cx1 <= cx0 or cy1 <= cy0 or (cx1 - cx0) * (cy1 - cy0) < area / 2:
+        return None
+    return BoundingBox(x=cx0, y=cy0, width=_span(cx0, cx1), height=_span(cy0, cy1))
+
+
+def _span(start: float, end: float) -> float:
+    """``end - start``, shaved so that ``start + span`` never rounds past the page edge."""
+    span = end - start
+    while start + span > 1.0:
+        span = float(np.nextafter(span, 0.0))
+    return span
+
+
 def release(template_id: str) -> bool:
     """Delete a template that was learned at runtime, and re-read the registry.
 
@@ -107,10 +394,13 @@ class TemplateRegistry:
         # them made every analysis take fifteen seconds instead of two, all of it spent
         # re-reading and re-describing the same fifty images.
         self._features: dict[str, tuple[list, np.ndarray]] = {}
+        # The same for lining a photograph up with a master (``page_alignment``).
+        self._alignment: dict[str, _Page | None] = {}
 
     def load(self) -> None:
         self._templates = {}
         self._features = {}
+        self._alignment = {}
         for root in TEMPLATE_ROOTS:
             for path in root.glob("T*/template.json"):
                 definition = TemplateDefinition.model_validate_json(path.read_text())
@@ -204,6 +494,14 @@ class TemplateRegistry:
             if score > best[2]:
                 best = (definition, page_index, score)
         return best
+
+    def alignment_page(self, template_id: str, page_index: int) -> "_Page | None":
+        """A master page prepared for ``page_alignment``, computed once per template page."""
+        key = f"{template_id}/{page_index}"
+        if key not in self._alignment:
+            master = cv2.imread(str(canonical_image_path(template_id, page_index)))
+            self._alignment[key] = _Page(master) if master is not None else None
+        return self._alignment[key]
 
     def _master_features(
         self, template_id: str, page_index: int, orb

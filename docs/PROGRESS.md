@@ -3557,3 +3557,187 @@ collect on an install without the optional bench extra.
 2,013 runs today alone -- so the stored-forms list showed nothing but benchmark runs. The demo
 server now runs on its own empty folders (`demo-state/`, outside the repository), and
 `docs/DEMO.md` says so.
+
+## 2026-10-21 (evening) — A sign-in and two portals
+
+**Asked for:** a way to show, from the clinic's side and from the patient's, that forms are
+stored.
+
+**What was built.** A sign-in page at `/`: one fixed clinic account (`admin` / `1234`), and a
+patient found by name and date of birth. Clinic staff get *Patients* (`/clinic`: everyone the
+store can name, with how many forms each) and a page per patient (`/patients/{key}`: each stored
+form with its answers, and a way into review). A patient gets `/me`: their own forms and
+answers, marked unconfirmed until someone signs off. `components/Portal.tsx` keeps each role to
+its own pages. The lookup is a new endpoint, `GET /api/v1/patients/find`, which matches forms
+person by person (`history.is_patient`): every word of the name given must be on the form, at
+least two of them, and the birth date must be the same day however each is written. Matching
+by person rather than by `patient_key` keeps one patient whose name was read whole on one form
+and in two parts on another as one patient.
+
+**Not security.** The session is a value in the browser's storage and the API is open. The
+sign-in page says so, and `KNOWN_LIMITATIONS.md` too. Real accounts remain a next step.
+
+**Found on the way.** The demo form's *Full Name* line is blank on the paper, so its patient
+has no name until a reviewer types one. `DEMO.md` now makes that the correction step.
+
+**Checked.** Backend unit tests pass, two of them new for the lookup, and `tsc` is clean. The
+whole flow was walked in a browser on a separate backend and a copy of the frontend, so the
+demo folders stay empty: a wrong password and a wrong birth date are refused with a message;
+the name correction files the form under its patient; the patient sees their answers; and each
+role is sent back to its own pages.
+
+## 2026-10-22 — Demo accounts, and three patients on file
+
+**The first sign-in failed for the user** with `admin` / `1234`. The server log shows the clinic
+page never loaded, so it failed in the browser. Two causes fit, and the cause was not
+confirmed: the user name compared exactly ("Admin", or a padded or autofilled value, failed),
+and a browser that refuses storage lost the session, so the gate sent the user straight back
+to sign-in with no message. Both are handled now. The name is trimmed and lowercased, autofill
+and auto-capitalisation are off, and the session is also kept in memory, so it lasts until a
+reload even where storage is blocked. Checked in a browser with " Admin ", "Patient1", a wrong
+password, and storage made to throw.
+
+**Accounts instead of a name and birth-date form** (user's choice): `admin` for clinic staff,
+`patient1` to `patient3` for patients, password `1234` for all, in `frontend/src/lib/session.ts`.
+A patient account maps to a name and date of birth, looked up through `/patients/find` as before.
+
+**Three patients on file.** All 111 LARGE filled PDFs were read zero-shot on a separate server
+with the demo's settings, and scored against the ground truth. The name and date of birth read
+cleanly on 25. The three cleanest, on three different layouts, were loaded into the demo store:
+Sung-min C Bergstrom (`cbsclinic`, 22 answers, one stray value flagged), Lachlan M Eguchi (a
+chiropractic form, 12 answers, all right) and Ezekiel S Brightwater (a dental form, 13 answers,
+one partial value flagged). Read like any upload: no corrections, not signed off.
+
+**Later the same morning: learned forms, scans, and refilled copies per patient.**
+- *Learned forms* (`/templates`, `GET /api/v1/templates`) lists every learned form with its
+  blank first page, pages, answer regions, whether it was learned from a blank, and how many
+  copies were read through it. It grows as forms are learned. The review page now takes a form
+  name when learning one.
+- Each stored form on a patient's page shows its scanned pages and, when it was read through a
+  learned form, a button that refills it onto that blank.
+- The three patients were reloaded the way a clinic works: each blank learned first, then the
+  copy read through it (`scripts/seed_demo.py`). This morning's zero-shot copies were set aside.
+  The first `patient1` (a 5-page packet) read well, but its blank taught only 30 answer regions,
+  so 15 values had no slot on the refilled copy. Replaced with Marisol W Eguchi.
+- **A selection mistake, caught on screen.** Candidates were scored by whether each value read
+  appears anywhere in the form's truth. That passed Marisol's e-mail line, which holds her
+  street address, unflagged. Label-by-label checks of the other two found them right, apart
+  from one flagged partial value. Two of Marisol's values need a reviewer (that e-mail, and
+  stray slashes after her birth date, which are flagged).
+- From two read-only reviews of the sign-in: only the account name is stored now, looked up on
+  every read, so a session saved by an earlier build counts as signed out (the likeliest reason
+  a browser skipped the sign-in page). Sessions are per tab, the password field no longer invites
+  Safari to generate a password, and the History tab's link no longer reloads the page.
+
+**09:10, demo day: what the user caught on screen, and the fixes.**
+- *Stray separators after a value.* A date typed over a printed "__/__/____" box kept the box's
+  slashes once the rule was removed ("12/08/1976 / /"), and an SSN kept a dash. `normalize` now
+  drops words made only of separators from the end of a value (`TRAILING_SEPARATORS`). Measured
+  on `LARGE/ground_truth_sample10.json` with and without it on the same morning: 149/258 recall
+  and 195/261 precision both ways. The demo flow reads exactly as before.
+- *A wrong e-mail.* Marisol W Eguchi's e-mail line held her street address, unflagged: a value
+  bound to the wrong question, the open defect. Not fixable this morning, so `patient1` is now
+  Anselm O Lindqvist, whose 11 answers are right label by label.
+- *Editing on the patient pages.* Staff and patients can edit an answer in place. It goes
+  through the existing correction endpoint, which now honours `reviewed`: a staff edit is the
+  review, a patient's edit stays flagged for the clinic. The history names who made each one.
+- *Create an account.* A patient can make an account if a form is on file under their name and
+  date of birth. Kept in the browser only, password stored as a SHA-256 digest.
+- *Layout.* Scanned-page thumbnails now reserve their height, so the table does not jump down
+  as they load.
+
+**09:30: choosing forms without circles or tick boxes, and filling blanks from the portal.**
+- *Filling blanks.* Each stored form on a patient page lists the questions with no answer on
+  file (tick boxes and signatures left out), and staff or the patient can fill one in. Same
+  correction endpoint, so the same rule: a staff entry is reviewed, a patient's stays flagged.
+- *Shorter, cleaner forms: none found.* All 43 benchmark forms of three pages or fewer were read
+  through their learned blank: only 6 filed the patient by name and birth date, and every one of
+  those carries at least one value under the wrong caption when checked by eye (the one-page
+  candidate read the street address as the city and the state as the zip). Almost every real
+  intake form also prints a sex or marital-status option list to circle. The three patients on
+  file stay, because they are the ones checked correct label by label, and the live demo keeps
+  the physical therapy form: no circle questions, and its 16 tick boxes read 16 of 16.
+- *The automatic label check is too lenient.* When no truth label resembles a caption it
+  accepts any value found elsewhere in the truth, so it passed both Marisol's e-mail line and
+  that one-page form. Seed and demo forms are checked by eye.
+
+**09:45: one standard record per patient.** Every answer was already filed under a canonical
+key, but the pages showed each form's own wording, so a name asked on every page of a packet,
+or in first, middle and last parts, appeared several times. `history.standard_record` merges a
+patient's forms into one answer per standard question, in the vocabulary's order: the newest
+form's value leads, and any other value read for the same question is shown beside it for a
+person to settle. First, middle and last names make the name when no whole name was read. Form
+and visit questions (`form.`, `consent.`, `signature.`) stay with their form. The unanswered
+questions list now leaves out a question already answered elsewhere on the same form, and lists
+each one once. This is the merge a FHIR `Patient` resource needs; emitting that resource is
+still a next step.
+
+**09:50: JSON export.** Each stored form can be downloaded as JSON (answers in reading order with
+the form's question, the standard key, value, page, confidence and review state) or as its FHIR
+R4 QuestionnaireResponse (the existing endpoint, now one button away). A patient's page saves the
+merged standard record with every form behind it. Built in the browser from data the API already
+serves; checked by capturing each file on the demo app: 11 answers, 11 FHIR items, a 9-row record.
+
+**09:55: ticking a box from the portal.** A learned form already records each tick-box question's
+options and boxes (`TemplateField.options`, `option_boxes`). `GET /choices` lists them for a
+stored form, and `POST /choices/{field}` answers an unanswered one: the value becomes the option's
+caption and the tick is recorded in that option's own box, so `regeneration.drawn_as_ticks` draws
+the X there (it now accepts a person's choice, source `manual_choice`, despite the revision filed
+for it). The empty answer is filed with who chose, as for any correction; an answered question is
+refused, and changed through the correction endpoint. Checked on a copy of the demo store: "Yes"
+for vision insurance drew a green X in the Yes box of the regenerated page; the portal lists both
+remaining tick-box questions as options. The *Download FHIR* button was removed at the user's
+request; the endpoint stays. Circled answers are still not read.
+
+**10:05: fixes from a read-only review of the day's changes.** Two reviewers read every change
+and replayed the demo on a scratch copy. Fixed: (1) the merged record put a date under the
+primary care physician on the demo form, because "Date of next visit with referring physician"
+is filed under that question by its last word; on one form, a caption in the question's own
+words now outranks a fragment match (`history.EXACT`, with a test). (2) The app never saw which
+values a refilled copy could not place: the API is another origin and did not expose
+`X-Unplaced-Fields`, so the page always said "Every value found a slot". (3) The History tab now
+shows what a filled blank became, and who made each change. (4) A question answered anywhere on
+a form no longer stays in the unanswered list under its caption. (5) The merged record reloads
+after an edit on the same page. (6) A patient can no longer rewrite the name or birth date their
+sign-in finds them by. (7) "Confirmed by the clinic" now needs a sign-off that still matches the
+values.
+
+**11:20: patients upload their own forms.** A patient can make an account before any form is on
+file, and upload a photo or PDF from their portal. The upload is read like any other, then filed
+under them (`FormAnalysis.submitted_by`, set by `POST /form-analyses/{id}/submitted-by`), so it
+is theirs even when no name can be read off the page; the clinic sees it under the same name.
+Accounts no longer ask for a birth date: a name that matches one patient on file takes that
+patient's date of birth, and a name that matches none starts an empty account. Stored and
+learned forms can be deleted from their pages (a stored form is moved aside and the deletion
+recorded). Checked on a copy of the demo store: an empty account, an upload, the form listed
+under the patient on both sides.
+
+**11:25: Regenerate is always offered.** A patient's upload that matches no learned form is
+learned from that copy at once, so it can be refilled straight away. Regenerate now shows on
+every stored form, on the patient pages and the review page; on a form not learned yet it learns
+it from the copy first (the server already did this). The clinic's capture keeps its explicit
+Learn step with the blank-form tick, because learning a blank as a filled copy would erase the
+form's own printing from the master. Checked on a copy: the demo's filled form uploaded as a
+patient learned 59 regions and refilled with every value placed; a never-learned form refilled
+straight from its stored record learned itself and placed every value.
+
+**11:34: the local AI model on demand, and account deletion.** Capture has a *Handwritten or hard to
+read* switch that sends that one upload to a second server with the local vision model on
+(`:8001`, same store). On two handwritten photos it read the names, birth date and ZIP that OCR
+alone turns to noise, at about 96 seconds a photo, with junk beside them, mostly flagged. Fixed on
+the way: the model's literal "null" was stored as an answer; that word alone is now dropped
+("None" and "N/A" can be real answers). A patient can delete an account they created; the user
+name is freed and their forms stay with the clinic.
+
+**11:40: uploads scoped to accounts, and another patient's form refused.** A patient's upload now
+belongs to the account that sent it (`submitted_by.account`): two accounts with the same name never
+share uploads, and a deleted account's uploads show on no patient page (they stay with the clinic).
+Clinic-read forms match on name and birth date both. On upload, a form whose read name shares no
+word with the patient's, or whose birth date is another day, is not added to their record; the
+page names who it seems to belong to. A form with no readable name is added as before.
+
+**Afternoon: a citation corrected.** arXiv 2604.16504 does not report 88-92% for Qwen2.5-VL,
+as earlier notes here said. Its synthetic-set table gives Qwen2.5-VL-3B 48% overall and 34%
+excluding blank fields, against 86% / 83% for Gemini 3.1 Flash Lite, and the open models were
+dropped before the real forms. The argument built on the wrong figure ("handwriting is a
+pipeline problem, not a model problem") does not hold.

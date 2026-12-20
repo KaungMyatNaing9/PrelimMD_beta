@@ -198,10 +198,16 @@ def _cache_write(image: Path, provider: str, raw: dict) -> None:
 
 def _fields_from(raw: dict) -> list[VisionField]:
     """The model's reply as fields, including a table's cells when those are asked for."""
+    # A model with nothing to report sometimes writes the JSON word itself, and "null" then
+    # reached the page as a patient's answer. Only that word: "None" and "N/A" are real answers.
     fields = [
         VisionField(
             label=str(f.get("label", "")).strip(),
-            value=(str(f["value"]).strip() or None) if f.get("value") is not None else None,
+            value=(
+                (str(f["value"]).strip() or None)
+                if f.get("value") is not None and str(f["value"]).strip().lower() != "null"
+                else None
+            ),
             handwritten=bool(f.get("handwritten")),
         )
         for f in raw.get("fields", [])

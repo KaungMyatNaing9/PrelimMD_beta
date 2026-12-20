@@ -165,6 +165,9 @@ class FormAnalysis(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     processing_time_ms: int
     attestations: list[Attestation] = Field(default_factory=list)
+    # A form a patient uploaded from their own portal: their name (and birth date, when their
+    # account has one). It files the form under them whatever the reader made of the page.
+    submitted_by: dict[str, str] | None = None
 
 
 class CompletionSession(BaseModel):

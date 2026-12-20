@@ -90,8 +90,11 @@ cd frontend
 npm run dev -- --hostname 127.0.0.1 --port 3000
 ```
 
-Then open <http://localhost:3000/capture> and upload a form. The API is at
-<http://localhost:8000/docs>.
+Then open <http://localhost:3000> and sign in. The demo accounts are `admin` for clinic staff
+and `patient1`, `patient2` and `patient3` for three patients, all with password `1234`. Clinic
+staff upload forms under *Capture*, and a patient sees and can correct their own stored forms.
+A new patient can create an account that matches a form on file. The sign-in is a demo gate, not
+security. The API is at <http://localhost:8000/docs>.
 
 A form to try, included in the repository:
 

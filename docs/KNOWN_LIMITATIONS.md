@@ -116,6 +116,19 @@ patient's sex or marital status is the worst failure this system could produce.
 answer region, and says so rather than deriving a template that would place values at
 invented coordinates.
 
+**Photographs (2026-11-25).** A form learned from a photo no longer prints copies on the
+photo: the clinic uploads the form's blank PDF once, and copies print on that. A curled,
+bowed or folded page is corrected patch by patch, which brings most of it within 1 mm,
+but the sharpest curled edge can stay up to 3.6 mm off, without a warning. A filled PDF uploaded as the blank is accepted, because nothing tells a blank from
+a filled copy reliably (answers read: 0-24 on blanks, 2-36 on fills). Three more gaps
+remain. A photo read *through* a learned form is read at the form's page positions without
+being lined up first, so slots on a photo with a margin are read off by that margin (copies
+are lined up; reading is not). A photo of a later page of a packet is not linked to its form,
+because linking compares first pages. And a value written past the end of its printed rule
+has no box on the clean blank, so it is filed by its caption, and a mis-mapped caption puts it
+on the wrong line ("Date of next visit with referring physician" lands on "Referring
+Physician" on the physical therapy form).
+
 ## Not implemented
 
 - **FHIR beyond one resource.** `GET /api/v1/form-analyses/{id}/fhir` emits an R4
@@ -124,7 +137,12 @@ invented coordinates.
   knowledge of US Core and C-CDA and to be checked against a LOINC release). Identity and contact
   fields are not coded, by design: they belong on a FHIR `Patient` resource. No other resource
   type is emitted.
-- **Authentication.** Sign-off records who *claimed* to check a form. Nothing verifies it.
+- **Authentication.** The sign-in is a demo gate, not security: four fixed accounts written
+  into the page (`admin` for clinic staff, `patient1` to `patient3` for three patients on file),
+  all with password `1234`. It decides which pages the browser shows, and the API behind them is
+  open. A patient account finds its forms by that patient's name and date of birth. Accounts
+  a patient creates are kept in that browser only. Sign-off records who *claimed* to check a
+  form, and nothing verifies that either.
 - **Storage is split.** PostgreSQL holds the append-only audit trail: every read and every
   correction, with the value it replaced. The working record of each form (`analysis.json` in
   its run folder) and the learned templates (`data/templates/`) are JSON files beside it. The

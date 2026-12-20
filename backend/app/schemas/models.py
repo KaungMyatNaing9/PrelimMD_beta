@@ -140,6 +140,11 @@ class TemplateDefinition(BaseModel):
     # The analysis this template was learned from, so a correction of that same copy can
     # take its patient's answers back out of what the template calls printing.
     derived_from: str | None = None
+    # What the master pages were made from: "pdf" is a document's own render, "image" is a
+    # photograph or a scan, with its tilt, shadows and the table around the page. An image
+    # master serves for matching and reading but not for printing a copy on, until the
+    # form's blank PDF replaces it. ``None`` on templates learned before this existed.
+    master_source: Literal["pdf", "image"] | None = None
 
     @model_validator(mode="after")
     def page_count_matches(self):

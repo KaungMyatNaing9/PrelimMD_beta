@@ -41,6 +41,19 @@ def test_a_qualifier_does_not_let_a_relative_claim_the_patients_field():
         assert match(label)[2] != "exact alias (phrase tail)"
 
 
+def test_a_printed_boxs_leftover_separators_are_not_part_of_the_value():
+    """A date typed over "__/__/____" kept the box's slashes once the rule was removed."""
+    from app.schemas.models import FieldType
+    from app.services.form_analyzer import normalize
+
+    assert normalize("12/08/1976 / /", FieldType.DATE) == "12/08/1976"
+    assert normalize("996-97-3292 -", FieldType.SHORT_TEXT) == "996-97-3292"
+    # Separators inside a value, or attached to it, are the value's own.
+    assert normalize("12 / 08 / 1976", FieldType.DATE) == "12 / 08 / 1976"
+    assert normalize("Yes / No", FieldType.SHORT_TEXT) == "Yes / No"
+    assert normalize("1420 Bellefield Ave.", FieldType.SHORT_TEXT) == "1420 Bellefield Ave."
+
+
 def test_the_empty_rule_is_not_part_of_the_value():
     from app.schemas.models import FieldType
     from app.services.form_analyzer import normalize

@@ -14,6 +14,7 @@ one is the better route.
 
 import logging
 import re
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -41,7 +42,17 @@ from app.services.field_layout import (
 )
 from app.services.form_analyzer import PRINTED_MARGIN, geometric_fields, widget_boxes
 from app.services.regeneration import label_key
-from app.services.templates import DERIVED_ROOT, preview_name, registry
+from app.services.templates import (
+    ALIGN_THRESHOLD,
+    DERIVED_ROOT,
+    _Page,
+    canonical_image_path,
+    map_box,
+    page_alignment,
+    page_map,
+    preview_name,
+    registry,
+)
 from app.services.vision_extractor import available as vision_available
 from app.services.vision_extractor import extract as vision_extract
 from app.services.vision_extractor import locate_values
@@ -545,6 +556,7 @@ def derive_template(
         page_count=len(learned),
         pages=[page for page, _, _ in learned],
         derived_from=analysis.analysis_id,
+        master_source="pdf" if pdf.exists() else "image",
     )
     (out / "template.json").write_text(definition.model_dump_json(indent=2))
     registry.load()
@@ -982,3 +994,151 @@ def learn_corrections(
     (folder / "template.json").write_text(definition.model_dump_json(indent=2))
     registry.load()
     return definition
+
+
+def replace_master(
+    template_id: str, analysis: FormAnalysis, page_image: Path
+) -> tuple[TemplateDefinition, dict]:
+    """Give a learned template the clean master of its form's blank PDF, in place.
+
+    A form first met as a photograph is learned from that photograph, and the photograph --
+    tilted, shadowed, the table around the page -- became the master every copy was
+    printed on. Once the clinic supplies the blank PDF, it replaces that master. The
+    template keeps its id and name, so every stored form already read through it refills
+    onto the PDF from then on.
+
+    The PDF is matched against the template's first page the way an upload is matched to a
+    template, and a different form is refused rather than adopted. Its pages are learned
+    exactly as a blank upload's are, from the page that matches onwards: a photograph of
+    page 3 of a packet is completed by page 3 of the packet's PDF. Every later page with a
+    master is matched to its PDF page too. A reviewer's taught slots are carried across
+    through the same match. One that cannot be carried is named in the report, never kept
+    in the photograph's coordinates.
+
+    The PDF must carry text. All 112 benchmark blanks from clinic websites do, and a PDF
+    that is a picture of a page (a phone photograph saved as a PDF) is the photograph this
+    replaces. One replacement at a time, so two at once cannot both claim the same version.
+    """
+    with _REPLACING:
+        return _replace_master(template_id, analysis, page_image)
+
+
+_REPLACING = threading.Lock()
+
+
+def _replace_master(
+    template_id: str, analysis: FormAnalysis, page_image: Path
+) -> tuple[TemplateDefinition, dict]:
+    old = registry.get(template_id)
+    folder = DERIVED_ROOT / template_id
+    if not folder.is_dir():
+        raise ValueError(f"{template_id} is not a learned template, so its master cannot be replaced")
+    run = page_image.parent
+    pdf = run / "source.pdf"
+    if not pdf.exists():
+        raise ValueError("Upload the empty form as a PDF.")
+    images = [page_image] + [run / f"page_{i}.png" for i in range(1, max(1, len(analysis.pages)))]
+    renders = {i: cv2.imread(str(path)) for i, path in enumerate(images) if path.exists()}
+    renders = {i: image for i, image in renders.items() if image is not None}
+    first = cv2.imread(str(canonical_image_path(template_id, 0)))
+    if first is None or not renders:
+        raise ValueError(f"{template_id} or the uploaded PDF has no page image to compare")
+
+    first_page = _Page(first)
+    fits = {i: page_alignment(first_page, image) for i, image in renders.items()}
+    start = max(fits, key=lambda i: fits[i][1])
+    if fits[start][0] is None or fits[start][1] < ALIGN_THRESHOLD:
+        raise ValueError(
+            "This PDF does not match the learned form. Upload the blank of the same form, "
+            "in the same version."
+        )
+    if any(start + page.page_index not in renders for page in old.pages):
+        raise ValueError(
+            f"The learned form has {old.page_count} pages, and this PDF has fewer than that "
+            "from its matching page on."
+        )
+    height, width = renders[start].shape[:2]
+    if not _pdf_words(pdf, start, width, height):
+        raise ValueError(
+            "This PDF is a picture of a page, with no text in it. Upload the form's own "
+            "empty PDF, as the clinic prints it."
+        )
+    # Every later page the learned form has a picture of must be that page of the PDF: the
+    # first page matching says nothing about what follows it.
+    transforms = {0: (first_page, fits[start][0])}
+    for before in old.pages:
+        if not before.page_index:
+            continue
+        old_master = cv2.imread(str(canonical_image_path(template_id, before.page_index)))
+        if old_master is None:
+            continue  # a page a reviewer added, with nothing on it to compare
+        old_page = _Page(old_master)
+        transform, found = page_alignment(old_page, renders[start + before.page_index])
+        if transform is None or found < ALIGN_THRESHOLD:
+            raise ValueError(
+                f"Page {before.page_index + 1} of the learned form does not match page "
+                f"{start + before.page_index + 1} of this PDF. Upload the blank of the same "
+                "form, in the same version and page order."
+            )
+        transforms[before.page_index] = (old_page, transform)
+
+    pages, masters, lost = [], [], []
+    carried = 0
+    for before in sorted(old.pages, key=lambda page: page.page_index):
+        at = start + before.page_index
+        page, master, _ = _learn_page(images[at], at, pdf, [])
+        page = page.model_copy(update={"page_index": before.page_index})
+        taught = [f for f in before.fields if f.taught]
+        if taught:
+            fitted = transforms.get(before.page_index)
+            # Corrected where the photographed page was curled or folded.
+            mapping = page_map(fitted[0], renders[at], fitted[1]) if fitted else None
+            words = words_from_image(images[at], settings.ocr_language) if mapping is not None else []
+            height, width = master.shape[:2]
+            for field in taught:
+                box = map_box(mapping, field.bbox) if mapping is not None else None
+                options = [map_box(mapping, o) for o in field.option_boxes] if box else []
+                if box is None or None in options:
+                    lost.append(field.label)
+                    continue
+                slot = field.model_copy(update={
+                    "bbox": box,
+                    "option_boxes": options,
+                    "printed_text": _printed_inside(box, words, width, height),
+                })
+                page.fields = [f for f in page.fields if f.field_id != slot.field_id] + [slot]
+                carried += 1
+        pages.append(page)
+        masters.append(master)
+    if not any(page.fields for page in pages):
+        raise ValueError(
+            "No answer regions were found on this PDF, so it cannot replace the learned form."
+        )
+
+    definition = TemplateDefinition(
+        template_id=template_id,
+        template_name=old.template_name,
+        version=old.version + 1,
+        page_count=len(pages),
+        pages=pages,
+        master_source="pdf",
+    )
+    # New pages first, then the old ones no page took, then the definition: a copy made
+    # meanwhile reads a complete master, the old one or the new.
+    written = {preview_name(page.page_index) for page in pages}
+    for page, master in zip(pages, masters, strict=True):
+        cv2.imwrite(str(folder / preview_name(page.page_index)), master)
+    for stale in folder.glob("blank_preview*.png"):
+        if stale.name not in written:
+            stale.unlink()
+    staged = folder / "template.json.new"
+    staged.write_text(definition.model_dump_json(indent=2))
+    staged.replace(folder / "template.json")
+    registry.load()
+    return definition, {
+        "matched_page": start,
+        # The share of each page's printing found on the other, once lined up.
+        "printing_found": round(fits[start][1], 3),
+        "taught_carried": carried,
+        "taught_not_carried": lost,
+    }

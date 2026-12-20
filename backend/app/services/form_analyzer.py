@@ -116,12 +116,19 @@ def strip_instruction(text):
 # -- and a reviewer was shown the rule as if the patient had typed it. Two or more, so a
 # single underscore inside an e-mail address survives.
 RULE_GLYPHS = re.compile(r"[_.\u2024\u2025\u2026]{2,}")
+# What a printed date or number box leaves once the rule is gone and the value typed over it is
+# read: the box's own separators, "12/08/1976 / /" or "996-97-3292 -". A word made of nothing
+# but separators, at the end of a value, says nothing.
+TRAILING_SEPARATORS = re.compile(r"(?:\s+[/\-|.]+)+$")
 
 
 def normalize(v, t):
     if isinstance(v, str):
         # Line by line, so a medication list keeps its line breaks.
-        v = "\n".join(" ".join(RULE_GLYPHS.sub(" ", line).split()) for line in v.split("\n"))
+        v = "\n".join(
+            TRAILING_SEPARATORS.sub("", " ".join(RULE_GLYPHS.sub(" ", line).split()))
+            for line in v.split("\n")
+        )
     if t == FieldType.DATE:
         months = {
             name: index

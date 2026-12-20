@@ -117,9 +117,10 @@ def main() -> int:
 
         out = ROOT / "artifacts" / f"fill_{blank.stem}.pdf"
         out.parent.mkdir(parents=True, exist_ok=True)
-        # The values a caller supplies, not values read off a form.
+        # The values a caller supplies, not values read off a form. These blanks are page
+        # images, and a template learned from an image prints only when asked to.
         curl("-o", str(out), "-X", "POST",
-             f"{args.api}/api/v1/templates/{template_id}/fill",
+             f"{args.api}/api/v1/templates/{template_id}/fill?allow_image_master=true",
              "-H", "Content-Type: application/json", "-d", json.dumps(wanted))
         hits = _check(out, template_id, wanted)
 
