@@ -151,6 +151,15 @@ SMOKE_PORT=8011 make smoke
 - `scripts/` — the measurement harnesses listed above.
 - `docs/` — architecture, API, licensing, known limitations.
 
+## Team
+
+Built for LOF LABS Summer 2026 by a team of two.
+
+- **Myat Minn Thiha**: reading forms (OCR, tick boxes, the optional vision model), learning and
+  refilling them, the review app and portals, and the measurement harnesses.
+- **Kaung Myat Naing**: the original project scaffold, with the upload step, the data schemas
+  and the first API.
+
 ## Licensing
 
 The project ships under Apache 2.0, and every dependency it ships is compatible with that
